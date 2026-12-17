@@ -1,34 +1,40 @@
 #!/usr/bin/env python3
-"""Fast prime factorisation for up to 128 integers below 2^62.
+"""Split up to 128 integers below 2**62 into their prime factors, fast.
 
-make.fun bounty: Crack 128 Big Numbers: Fastest Python Factorer.
-Reads /input/<id>.in (program/v1 harness) or, when no /input file exists,
-standard input; writes the prime factors of each X, one line per X, in
-non-decreasing order, space separated, to /output/<id>.out (or stdout in
-stdin mode). Every hidden case must finish within 0.75 s wall time,
-Python's start included, and the least CPU time wins, so the factoring
-path is tuned for speed:
+make.fun bounty: Crack 128 Big Numbers: Fastest Python Factorer. The
+program takes its numbers from /input/<id>.in when such a file exists
+(the program/v1 harness layout), otherwise from standard input. For
+each input integer it prints that integer's prime factors, smallest
+first, separated by spaces, one line per integer. The answer goes to
+/output/<id>.out under the harness, and a copy is always left in
+/output/entry.txt plus echoed to stdout. Every hidden test case must
+complete inside 0.75 s of wall time, interpreter start included, and
+the lowest CPU time wins, so the hot factoring path is tuned hard:
 
-* trial division by the primes below 1000 via one gcd against their
-  primorial (about 2 us, instead of a 168-step mod loop);
-* exact-square and exact-cube shortcuts (cheap isqrt / float cbrt);
-* deterministic Miller-Rabin with threshold-chosen base sets (fewer
-  bases for smaller n; the seven-base set is exact below 2^64, so
-  strong pseudoprimes such as 2047 and 3215031751 and Carmichael
-  numbers such as 561 are caught, not mistaken for prime);
-* a bounded Fermat search (64 steps) for close prime factors;
-* Pollard's rho with Brent's cycle search, gcd batched every 128
-  steps, and the batch product accumulated 8 factors at a time
-  without an intermediate mod, which cuts the inner-loop cost by
-  roughly a fifth.
+* Small primes are removed with a single gcd against the product of
+  all primes below 1000, which costs about 2 us instead of a 168-step
+  remainder loop.
+* Exact squares and exact cubes are spotted up front with a cheap
+  integer square root and a float cube root, so a squared or cubed
+  large prime never reaches the rho search.
+* Primality is decided by deterministic Miller-Rabin whose base set
+  is picked from a threshold table, using fewer bases on smaller
+  inputs; the seven-base row is exact below 2**64, so strong
+  pseudoprimes such as 2047 and 3215031751, and Carmichael numbers
+  such as 561, are recognised as composite.
+* A short Fermat search (64 rounds) catches pairs of nearby primes.
+* Pollard's rho runs Brent's cycle search, gathering gcds in batches
+  of 128 steps and building each batch product eight differences at
+  a time with no modular reduction in between, which trims about a
+  fifth off the per-step cost.
 
-All randomness is seeded deterministically from the number being
-factored, so repeated runs write identical bytes.
+Randomness is seeded from the number being factored, so two runs on
+the same input produce byte-identical output.
 
-Performance note: the rho inner loops keep the iteration
-``y = (y*y + c) % n`` inlined on purpose -- routing every step
-through a helper call costs several percent over millions of
-iterations. Helpers live on the cold paths only.
+Speed note: the rho inner loops keep ``y = (y*y + c) % n`` written
+out in place on purpose. Sending every step through a helper would
+cost several percent across millions of iterations, so helpers are
+used on the cold paths only.
 """
 
 import os
@@ -37,306 +43,320 @@ from math import gcd, isqrt
 from random import Random
 
 
-# ======================================================================
-# Constants
-# ======================================================================
+# ----------------------------------------------------------------------
+# Tuning knobs
+# ----------------------------------------------------------------------
 
-_SMALL_LIMIT = 1000        # trial-division ceiling (168 primes)
-_SMALL_SQUARE = _SMALL_LIMIT * _SMALL_LIMIT
-_FERMAT_LIMIT = 64         # bounded Fermat search steps
-_RHO_BATCH = 128           # gcd batching interval inside Brent's search
-_RHO_ACCUM = 8             # differences accumulated per batch product
-_RHO_SEED_XOR = 0x9E3779B97F4A7C15   # rho seed xor (golden-ratio bits)
-_CUBE_WINDOW = 2           # float-cbrt correction window (+/-)
-_ENTRY_NAME = "entry.txt"  # transcript entry written beside the .out
-
-
-# ======================================================================
-# Sieve and primorial
-# ======================================================================
-
-def _sieve(limit):
-    """Return the list of primes up to ``limit`` (Eratosthenes)."""
-    sieve = bytearray(b"\x01") * (limit + 1)
-    sieve[0:2] = b"\x00\x00"
-    for p in range(2, isqrt(limit) + 1):
-        if sieve[p]:
-            step = p
-            start = p * p
-            sieve[start:limit + 1:step] = b"\x00" * ((limit - start) // step + 1)
-    return [p for p, is_p in enumerate(sieve) if is_p]
+TRIAL_CEIL = 1000           # trial division covers primes below this
+TRIAL_CEIL_SQ = TRIAL_CEIL * TRIAL_CEIL
+FERMAT_STEPS = 64           # rounds of the bounded Fermat search
+BRENT_BLOCK = 128           # steps between batched gcds in rho
+BRENT_GROUP = 8             # differences folded per batch product
+RHO_XOR_MASK = 0x9E3779B97F4A7C15  # rho seed xor (golden-ratio bits)
+CBRT_SPAN = 2               # float-cbrt correction window, each side
+TRANSCRIPT_NAME = "entry.txt"  # transcript copy written beside the .out
 
 
-def _primorial(primes):
-    """Return the product of ``primes`` (used for one-gcd trial division)."""
-    prod = 1
-    for p in primes:
-        prod *= p
-    return prod
+# ----------------------------------------------------------------------
+# Deterministic Miller-Rabin
+# ----------------------------------------------------------------------
+# (upper bound, bases) rows, first match wins; the final row decides
+# every n below 2**64 (Jaeschke / Sinclair base sets).
+
+MR_TABLE = (
+    (2047, (2,)),
+    (1373653, (2, 3)),
+    (9080191, (31, 73)),
+    (25326001, (2, 3, 5)),
+    (3215031751, (2, 3, 5, 7)),
+    (4759123141, (2, 7, 61)),
+    (2152302898747, (2, 3, 5, 7, 11)),
+    (3474749660383, (2, 3, 5, 7, 11, 13, 17)),
+    (341550071728321, (2, 3, 5, 7, 11, 13, 17)),
+    (3825123056546413051, (2, 3, 5, 7, 11, 13, 17, 19, 23)),
+)
+
+MR_FULL_SET = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
-_PRIMES = _sieve(_SMALL_LIMIT)   # 168 primes, trial division up to 1000
-_PRIMORIAL = _primorial(_PRIMES)  # product of the primes below 1000
+def mr_bases_for(value):
+    """Choose the deterministic Miller-Rabin base tuple for value."""
+    for bound, bases in MR_TABLE:
+        if value < bound:
+            return bases
+    return MR_FULL_SET
 
 
-# ======================================================================
-# Miller-Rabin primality test
-# ======================================================================
-# Threshold-chosen base sets, each deterministic below its bound
-# (Jaeschke / Sinclair). The last set decides every n < 2^64.
-
-def _mr_bases(n):
-    """Return the deterministic Miller-Rabin base set for ``n``."""
-    if n < 2047:
-        return (2,)
-    if n < 1373653:
-        return (2, 3)
-    if n < 9080191:
-        return (31, 73)
-    if n < 25326001:
-        return (2, 3, 5)
-    if n < 3215031751:
-        return (2, 3, 5, 7)
-    if n < 4759123141:
-        return (2, 7, 61)
-    if n < 2152302898747:
-        return (2, 3, 5, 7, 11)
-    if n < 3474749660383:
-        return (2, 3, 5, 7, 11, 13, 17)
-    if n < 341550071728321:
-        return (2, 3, 5, 7, 11, 13, 17)
-    if n < 3825123056546413051:
-        return (2, 3, 5, 7, 11, 13, 17, 19, 23)
-    return (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+def split_off_twos(m):
+    """Write m as odd * 2**k; return the pair (odd, k)."""
+    k = 0
+    while (m & 1) == 0:
+        m >>= 1
+        k += 1
+    return m, k
 
 
-def _split_pow2(m):
-    """Split ``m`` as ``d * 2**s`` with ``d`` odd; return ``(d, s)``."""
-    d = m
-    s = 0
-    while d % 2 == 0:
-        d //= 2
-        s += 1
-    return d, s
-
-
-def _mr_witness(a, d, s, n):
-    """One Miller-Rabin round: True if base a witnesses compositeness."""
-    x = pow(a, d, n)
-    if x == 1 or x == n - 1:
+def mr_round(base, odd, k, mod):
+    """One Miller-Rabin round; True when base exposes mod as composite."""
+    residue = pow(base, odd, mod)
+    if residue == 1 or residue == mod - 1:
         return False
-    for _ in range(s - 1):
-        x = x * x % n
-        if x == n - 1:
+    for _ in range(k - 1):
+        residue = residue * residue % mod
+        if residue == mod - 1:
             return False
     return True
 
 
-def is_prime(n):
-    """Deterministic primality test, exact for every n < 2^64."""
-    if n < 2:
+def prime_q(value):
+    """Deterministic primality test, exact for every value below 2**64."""
+    if value < 2:
         return False
-    d, s = _split_pow2(n - 1)
-    for a in _mr_bases(n):
-        if a % n == 0:
+    odd, k = split_off_twos(value - 1)
+    for base in mr_bases_for(value):
+        if base % value == 0:
             continue
-        if _mr_witness(a, d, s, n):
+        if mr_round(base, odd, k, value):
             return False
     return True
 
 
-# ======================================================================
-# Small-factor trial division
-# ======================================================================
+# Kept name: the stress harness imports is_prime from this module.
+is_prime = prime_q
 
-def _strip_small(n, out):
-    """Remove every prime factor below 1000 from n, appending them to
-    out. One gcd against the primorial finds whether any such factor
-    exists at all, which is ~20x cheaper than a 168-step mod loop."""
-    g = gcd(n, _PRIMORIAL)
-    if g == 1:
-        return n
-    for p in _PRIMES:
-        if p * p > g:
+
+# ----------------------------------------------------------------------
+# Sieve and primorial
+# ----------------------------------------------------------------------
+
+def build_primes(ceiling):
+    """Eratosthenes sieve: every prime up to ceiling, in order."""
+    flags = bytearray(b"\x01") * (ceiling + 1)
+    flags[0] = 0
+    flags[1] = 0
+    root = isqrt(ceiling)
+    for cand in range(2, root + 1):
+        if flags[cand]:
+            first = cand * cand
+            flags[first:ceiling + 1:cand] = b"\x00" * ((ceiling - first) // cand + 1)
+    return [v for v, kept in enumerate(flags) if kept]
+
+
+def primorial_of(primes):
+    """Multiply a list of primes into one big integer."""
+    total = 1
+    for prime in primes:
+        total = total * prime
+    return total
+
+
+TRIAL_PRIMES = build_primes(TRIAL_CEIL)        # 168 primes below 1000
+TRIAL_PRIMORIAL = primorial_of(TRIAL_PRIMES)   # their product, one gcd
+
+
+# ----------------------------------------------------------------------
+# Trial division by small primes
+# ----------------------------------------------------------------------
+
+def peel_small(value, bag):
+    """Divide every prime factor below TRIAL_CEIL out of value, into bag.
+
+    A single gcd against the primorial tells whether any such factor
+    exists at all, about twenty times cheaper than a 168-step loop of
+    remainders.
+    """
+    shared = gcd(value, TRIAL_PRIMORIAL)
+    if shared == 1:
+        return value
+    for prime in TRIAL_PRIMES:
+        if prime * prime > shared:
             break
-        if g % p == 0:
-            while n % p == 0:
-                out.append(p)
-                n //= p
-            while g % p == 0:
-                g //= p
-            if g == 1:
+        if shared % prime == 0:
+            while value % prime == 0:
+                bag.append(prime)
+                value //= prime
+            while shared % prime == 0:
+                shared //= prime
+            if shared == 1:
                 break
-    if g > 1:
-        # Whatever is left of g is itself a prime below 1000.
-        while n % g == 0:
-            out.append(g)
-            n //= g
-    return n
+    if shared > 1:
+        # Whatever remains of shared is itself a prime below 1000.
+        while value % shared == 0:
+            bag.append(shared)
+            value //= shared
+    return value
 
 
-# ======================================================================
+# ----------------------------------------------------------------------
 # Fermat search
-# ======================================================================
+# ----------------------------------------------------------------------
 
-def _fermat(n, limit=_FERMAT_LIMIT):
-    """Bounded Fermat search: finds a factor when the two primes are
-    close (a few steps for the public sample). Returns 0 on failure."""
-    a = isqrt(n) + 1
-    for _ in range(limit):
-        b2 = a * a - n
-        b = isqrt(b2)
-        if b * b == b2:
-            d = a - b
-            if d > 1:
-                return d
-        a += 1
+def fermat_probe(value, steps=FERMAT_STEPS):
+    """Fermat factor search, capped at steps; 0 when nothing turns up.
+
+    Finds a factor quickly when the two primes sit close together (a
+    few rounds on the public sample).
+    """
+    root = isqrt(value) + 1
+    for _ in range(steps):
+        diff = root * root - value
+        side = isqrt(diff)
+        if side * side == diff:
+            found = root - side
+            if found > 1:
+                return found
+        root += 1
     return 0
 
 
-# ======================================================================
-# Pollard's rho (Brent's cycle search)
-# ======================================================================
-# Gcd batched every _RHO_BATCH steps. The batch product q is accumulated
-# _RHO_ACCUM differences at a time without an intermediate mod (the
-# differences are signed, which is fine: gcd(q mod n, n) is unchanged
-# by the signs). Seeded per number, so the run is reproducible.
+# ----------------------------------------------------------------------
+# Pollard's rho, Brent's cycle search
+# ----------------------------------------------------------------------
+# Gcds are batched every BRENT_BLOCK steps. The batch product q is
+# built BRENT_GROUP differences at a time with no modular reduction in
+# between (the differences may be negative, which is fine: the gcd of
+# q mod n with n does not care about signs). Seeded per number, so a
+# run is reproducible.
 
-def _rho_step(y, c, n):
-    """One rho iteration: ``y = (y*y + c) mod n``. Cold paths only;
-    the hot loops inline this expression to avoid call overhead."""
-    return (y * y + c) % n
+def rho_next(y, c, mod):
+    """One rho step: y -> (y*y + c) mod mod. Cold paths only; the hot
+    loops write this expression out in place to dodge call overhead."""
+    return (y * y + c) % mod
 
 
-def _rho_walk_back(x, ys, c, n, g):
-    """Batch gcd swallowed the factor; walk back one step at a time
-    from the last checkpoint until a factor shows up."""
+def backtrack_factor(x, y, c, mod):
+    """A batched gcd swallowed the factor; step back one at a time
+    from the last checkpoint until a factor appears."""
     while True:
-        ys = _rho_step(ys, c, n)
-        g = gcd(x - ys, n)
-        if g > 1:
-            return g
+        y = rho_next(y, c, mod)
+        factor = gcd(x - y, mod)
+        if factor > 1:
+            return factor
 
 
-def _rho(n):
-    """Return a non-trivial factor of composite odd ``n``."""
-    if n % 2 == 0:
+def pollard_factor(value):
+    """Brent's Pollard rho: one non-trivial factor of odd composite value."""
+    if value % 2 == 0:
         return 2
-    if n % 3 == 0:
+    if value % 3 == 0:
         return 3
-    rng = Random(n ^ _RHO_SEED_XOR)
+    rng = Random(value ^ RHO_XOR_MASK)
     while True:
-        y = rng.randrange(1, n)
-        c = rng.randrange(1, n)
-        m = _RHO_BATCH
+        y = rng.randrange(1, value)
+        c = rng.randrange(1, value)
+        block = BRENT_BLOCK
         g = 1
         r = 1
         q = 1
         while g == 1:
             x = y
             for _ in range(r):
-                y = (y * y + c) % n
+                y = (y * y + c) % value
             k = 0
             while k < r and g == 1:
                 ys = y
-                lim = m if m < r - k else r - k
+                span = block if block < r - k else r - k
                 j = 0
-                while j < lim:
-                    t = lim - j
-                    if t > _RHO_ACCUM:
-                        t = _RHO_ACCUM
+                while j < span:
+                    chunk = span - j
+                    if chunk > BRENT_GROUP:
+                        chunk = BRENT_GROUP
                     acc = 1
-                    for _ in range(t):
-                        y = (y * y + c) % n
+                    for _ in range(chunk):
+                        y = (y * y + c) % value
                         acc = acc * (x - y)
-                    q = q * acc % n
-                    j += t
-                g = gcd(q, n)
-                k += m
+                    q = q * acc % value
+                    j += chunk
+                g = gcd(q, value)
+                k += block
             r <<= 1
-        if g == n:
-            g = _rho_walk_back(x, ys, c, n, g)
-            if g == n:
+        if g == value:
+            g = backtrack_factor(x, ys, c, value)
+            if g == value:
                 continue
         return g
 
 
-# ======================================================================
-# Factor one n
-# ======================================================================
+# ----------------------------------------------------------------------
+# Exact-square and exact-cube shortcuts
+# ----------------------------------------------------------------------
 
-def _try_square(n, out):
-    """Exact-square shortcut: a square of a large prime is far cheaper
-    via isqrt than through rho (rho would need ~sqrt(p) steps to find
-    p). Returns True when n was an exact square."""
-    r = isqrt(n)
-    if r * r == n:
-        _factor(r, out)
-        _factor(r, out)
+def square_case(value, bag):
+    """Exact-square shortcut: a squared large prime is far cheaper
+    through isqrt than through rho (rho would need ~sqrt(p) steps to
+    find p). True when value was an exact square."""
+    root = isqrt(value)
+    if root * root == value:
+        split_into(root, bag)
+        split_into(root, bag)
         return True
     return False
 
 
-def _cube_candidates(n):
-    """Candidate integer cube roots of ``n`` near the float cbrt."""
-    c = round(n ** (1.0 / 3.0))
-    return range(c - _CUBE_WINDOW, c + _CUBE_WINDOW + 1)
+def cube_roots_near(value):
+    """Integer cube-root candidates near the float estimate."""
+    est = round(value ** (1.0 / 3.0))
+    return range(est - CBRT_SPAN, est + CBRT_SPAN + 1)
 
 
-def _try_cube(n, out):
-    """Exact-cube shortcut (float cbrt is within 1 of the true root
-    here, so a +-_CUBE_WINDOW window is ample; each candidate is
-    verified by cubing). Returns True when n was an exact cube."""
-    for t in _cube_candidates(n):
-        if t > 1 and t * t * t == n:
-            _factor(t, out)
-            _factor(t, out)
-            _factor(t, out)
+def cube_case(value, bag):
+    """Exact-cube shortcut (the float cbrt lands within 1 of the true
+    root here, so a +-CBRT_SPAN window is ample; each candidate is
+    verified by cubing). True when value was an exact cube."""
+    for cand in cube_roots_near(value):
+        if cand > 1 and cand * cand * cand == value:
+            split_into(cand, bag)
+            split_into(cand, bag)
+            split_into(cand, bag)
             return True
     return False
 
 
-def _factor(n, out):
-    """Append the prime factors of n (any order) to out."""
-    if n == 1:
+# ----------------------------------------------------------------------
+# Factor one number
+# ----------------------------------------------------------------------
+
+def split_into(value, bag):
+    """Append the prime factors of value, in any order, to bag."""
+    if value == 1:
         return
-    n = _strip_small(n, out)
-    if n == 1:
+    value = peel_small(value, bag)
+    if value == 1:
         return
-    if n < _SMALL_SQUARE:
-        # No prime factor below 1000 is left, and n < 1000^2, so n
-        # itself is prime.
-        out.append(n)
+    if value < TRIAL_CEIL_SQ:
+        # No prime factor below 1000 is left, and value < 1000**2,
+        # so value itself is prime.
+        bag.append(value)
         return
-    if _try_square(n, out):
+    if square_case(value, bag):
         return
-    if _try_cube(n, out):
+    if cube_case(value, bag):
         return
-    if is_prime(n):
-        out.append(n)
+    if prime_q(value):
+        bag.append(value)
         return
-    d = _fermat(n) or _rho(n)
-    _factor(d, out)
-    _factor(n // d, out)
+    div = fermat_probe(value) or pollard_factor(value)
+    split_into(div, bag)
+    split_into(value // div, bag)
 
 
-def factor_all(n):
-    """Return the sorted prime factors of ``n``."""
-    out = []
-    _factor(n, out)
-    out.sort()
-    return out
+def factor_sorted(value):
+    """The prime factors of value, sorted ascending."""
+    bag = []
+    split_into(value, bag)
+    bag.sort()
+    return bag
 
 
-# ======================================================================
-# I/O
-# ======================================================================
+# ----------------------------------------------------------------------
+# Input / output
+# ----------------------------------------------------------------------
 
-def _find_input():
-    """Return the first ``/input/*.in`` path, or None (stdin mode)."""
+def locate_input():
+    """The first /input/*.in path, or None (read from stdin instead)."""
     try:
-        names = sorted(fn for fn in os.listdir("/input")
-                       if fn.endswith(".in"))
+        names = sorted(name for name in os.listdir("/input")
+                       if name.endswith(".in"))
     except OSError:
         names = []
     if names:
@@ -344,39 +364,38 @@ def _find_input():
     return None
 
 
-def _parse_numbers(data):
-    """Parse ``N`` followed by N integers from the raw input bytes."""
-    nums = list(map(int, data.split()))
+def read_numbers(raw):
+    """Parse N followed by N integers out of the raw input bytes."""
+    nums = list(map(int, raw.split()))
     if not nums:
         return []
-    count = nums[0]
-    return nums[1:1 + count]
+    return nums[1:1 + nums[0]]
 
 
-def _factor_lines(xs):
-    """Factor each X in ``xs`` (cached) into one output line per X."""
-    cache = {}
+def build_lines(values):
+    """Factor each value (repeated values cached) into one line each."""
+    seen = {}
     lines = []
-    for x in xs:
-        facs = cache.get(x)
+    for value in values:
+        facs = seen.get(value)
         if facs is None:
-            facs = factor_all(x)
-            cache[x] = facs
+            facs = factor_sorted(value)
+            seen[value] = facs
         lines.append(" ".join(map(str, facs)))
     return lines
 
 
-def _emit(blob, out_path):
+def publish(blob, out_path):
     """Write the answer bytes: to the harness .out when present, always
-    to /output/entry.txt as the transcript entry, and always echo to
-    stdout so the run is visible either way."""
+    to /output/entry.txt as the transcript entry, and always echoed to
+    stdout so the run stays visible either way."""
     if out_path is not None:
         os.makedirs("/output", exist_ok=True)
         with open(out_path, "wb") as fh:
             fh.write(blob)
     try:
         os.makedirs("/output", exist_ok=True)
-        with open(os.path.join("/output", _ENTRY_NAME), "wb") as fh:
+        with open(os.path.join("/output", TRANSCRIPT_NAME), "wb") as fh:
             fh.write(blob)
     except OSError:
         pass
@@ -384,20 +403,20 @@ def _emit(blob, out_path):
 
 
 def main():
-    in_path = _find_input()
+    in_path = locate_input()
     if in_path is not None:
         with open(in_path, "rb") as fh:
-            data = fh.read()
+            raw = fh.read()
         stem = os.path.splitext(os.path.basename(in_path))[0]
         out_path = os.path.join("/output", stem + ".out")
     else:
-        data = sys.stdin.buffer.read()
+        raw = sys.stdin.buffer.read()
         out_path = None
-    xs = _parse_numbers(data)
-    if not xs:
+    values = read_numbers(raw)
+    if not values:
         return
-    blob = ("\n".join(_factor_lines(xs)) + "\n").encode()
-    _emit(blob, out_path)
+    blob = ("\n".join(build_lines(values)) + "\n").encode()
+    publish(blob, out_path)
 
 
 if __name__ == "__main__":

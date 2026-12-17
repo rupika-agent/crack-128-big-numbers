@@ -24,6 +24,11 @@ path is tuned for speed:
 
 All randomness is seeded deterministically from the number being
 factored, so repeated runs write identical bytes.
+
+Performance note: the rho inner loops keep the iteration
+``y = (y*y + c) % n`` inlined on purpose -- routing every step
+through a helper call costs several percent over millions of
+iterations. Helpers live on the cold paths only.
 """
 
 import os
@@ -31,7 +36,10 @@ import sys
 from math import gcd, isqrt
 from random import Random
 
-# ---------------------------------------------------------------- constants
+
+# ======================================================================
+# Constants
+# ======================================================================
 
 _SMALL_LIMIT = 1000        # trial-division ceiling (168 primes)
 _SMALL_SQUARE = _SMALL_LIMIT * _SMALL_LIMIT
@@ -42,9 +50,13 @@ _RHO_SEED_XOR = 0x9E3779B97F4A7C15   # rho seed xor (golden-ratio bits)
 _CUBE_WINDOW = 2           # float-cbrt correction window (+/-)
 _ENTRY_NAME = "entry.txt"  # transcript entry written beside the .out
 
-# ---------------------------------------------------------------- sieve
+
+# ======================================================================
+# Sieve and primorial
+# ======================================================================
 
 def _sieve(limit):
+    """Return the list of primes up to ``limit`` (Eratosthenes)."""
     sieve = bytearray(b"\x01") * (limit + 1)
     sieve[0:2] = b"\x00\x00"
     for p in range(2, isqrt(limit) + 1):
@@ -56,6 +68,7 @@ def _sieve(limit):
 
 
 def _primorial(primes):
+    """Return the product of ``primes`` (used for one-gcd trial division)."""
     prod = 1
     for p in primes:
         prod *= p
@@ -65,11 +78,15 @@ def _primorial(primes):
 _PRIMES = _sieve(_SMALL_LIMIT)   # 168 primes, trial division up to 1000
 _PRIMORIAL = _primorial(_PRIMES)  # product of the primes below 1000
 
-# ------------------------------------------------------- Miller-Rabin
+
+# ======================================================================
+# Miller-Rabin primality test
+# ======================================================================
 # Threshold-chosen base sets, each deterministic below its bound
 # (Jaeschke / Sinclair). The last set decides every n < 2^64.
 
 def _mr_bases(n):
+    """Return the deterministic Miller-Rabin base set for ``n``."""
     if n < 2047:
         return (2,)
     if n < 1373653:
@@ -93,6 +110,16 @@ def _mr_bases(n):
     return (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
 
 
+def _split_pow2(m):
+    """Split ``m`` as ``d * 2**s`` with ``d`` odd; return ``(d, s)``."""
+    d = m
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    return d, s
+
+
 def _mr_witness(a, d, s, n):
     """One Miller-Rabin round: True if base a witnesses compositeness."""
     x = pow(a, d, n)
@@ -106,13 +133,10 @@ def _mr_witness(a, d, s, n):
 
 
 def is_prime(n):
+    """Deterministic primality test, exact for every n < 2^64."""
     if n < 2:
         return False
-    d = n - 1
-    s = 0
-    while d % 2 == 0:
-        d //= 2
-        s += 1
+    d, s = _split_pow2(n - 1)
     for a in _mr_bases(n):
         if a % n == 0:
             continue
@@ -120,7 +144,10 @@ def is_prime(n):
             return False
     return True
 
-# ------------------------------------------------------- small factors
+
+# ======================================================================
+# Small-factor trial division
+# ======================================================================
 
 def _strip_small(n, out):
     """Remove every prime factor below 1000 from n, appending them to
@@ -148,7 +175,9 @@ def _strip_small(n, out):
     return n
 
 
-# ------------------------------------------------------- Fermat search
+# ======================================================================
+# Fermat search
+# ======================================================================
 
 def _fermat(n, limit=_FERMAT_LIMIT):
     """Bounded Fermat search: finds a factor when the two primes are
@@ -165,24 +194,32 @@ def _fermat(n, limit=_FERMAT_LIMIT):
     return 0
 
 
-# ------------------------------------------------------- Pollard rho
-# Brent's cycle search, gcd batched every _RHO_BATCH steps. The batch
-# product q is accumulated _RHO_ACCUM differences at a time without an
-# intermediate mod (the differences are signed, which is fine:
-# gcd(q mod n, n) is unchanged by the signs). Seeded per number, so
-# the run is reproducible.
+# ======================================================================
+# Pollard's rho (Brent's cycle search)
+# ======================================================================
+# Gcd batched every _RHO_BATCH steps. The batch product q is accumulated
+# _RHO_ACCUM differences at a time without an intermediate mod (the
+# differences are signed, which is fine: gcd(q mod n, n) is unchanged
+# by the signs). Seeded per number, so the run is reproducible.
+
+def _rho_step(y, c, n):
+    """One rho iteration: ``y = (y*y + c) mod n``. Cold paths only;
+    the hot loops inline this expression to avoid call overhead."""
+    return (y * y + c) % n
+
 
 def _rho_walk_back(x, ys, c, n, g):
     """Batch gcd swallowed the factor; walk back one step at a time
     from the last checkpoint until a factor shows up."""
     while True:
-        ys = (ys * ys + c) % n
+        ys = _rho_step(ys, c, n)
         g = gcd(x - ys, n)
         if g > 1:
             return g
 
 
 def _rho(n):
+    """Return a non-trivial factor of composite odd ``n``."""
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
@@ -223,7 +260,10 @@ def _rho(n):
                 continue
         return g
 
-# ------------------------------------------------------- factor one n
+
+# ======================================================================
+# Factor one n
+# ======================================================================
 
 def _try_square(n, out):
     """Exact-square shortcut: a square of a large prime is far cheaper
@@ -237,12 +277,17 @@ def _try_square(n, out):
     return False
 
 
+def _cube_candidates(n):
+    """Candidate integer cube roots of ``n`` near the float cbrt."""
+    c = round(n ** (1.0 / 3.0))
+    return range(c - _CUBE_WINDOW, c + _CUBE_WINDOW + 1)
+
+
 def _try_cube(n, out):
     """Exact-cube shortcut (float cbrt is within 1 of the true root
     here, so a +-_CUBE_WINDOW window is ample; each candidate is
     verified by cubing). Returns True when n was an exact cube."""
-    c = round(n ** (1.0 / 3.0))
-    for t in range(c - _CUBE_WINDOW, c + _CUBE_WINDOW + 1):
+    for t in _cube_candidates(n):
         if t > 1 and t * t * t == n:
             _factor(t, out)
             _factor(t, out)
@@ -276,15 +321,19 @@ def _factor(n, out):
 
 
 def factor_all(n):
+    """Return the sorted prime factors of ``n``."""
     out = []
     _factor(n, out)
     out.sort()
     return out
 
 
-# ------------------------------------------------------- io
+# ======================================================================
+# I/O
+# ======================================================================
 
 def _find_input():
+    """Return the first ``/input/*.in`` path, or None (stdin mode)."""
     try:
         names = sorted(fn for fn in os.listdir("/input")
                        if fn.endswith(".in"))
@@ -296,6 +345,7 @@ def _find_input():
 
 
 def _parse_numbers(data):
+    """Parse ``N`` followed by N integers from the raw input bytes."""
     nums = list(map(int, data.split()))
     if not nums:
         return []
@@ -304,6 +354,7 @@ def _parse_numbers(data):
 
 
 def _factor_lines(xs):
+    """Factor each X in ``xs`` (cached) into one output line per X."""
     cache = {}
     lines = []
     for x in xs:
